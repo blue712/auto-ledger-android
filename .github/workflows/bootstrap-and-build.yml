@@ -12,7 +12,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Create minimal Android project
+      - name: Create Android project
         run: |
           cat << 'EOF' > settings.gradle.kts
           pluginManagement {
@@ -55,8 +55,8 @@ jobs:
               applicationId = "com.example.autoledger"
               minSdk = 26
               targetSdk = 34
-              versionCode = 1
-              versionName = "0.1.0"
+              versionCode = 2
+              versionName = "0.2.0"
             }
             compileOptions {
               sourceCompatibility = JavaVersion.VERSION_17
@@ -72,14 +72,21 @@ jobs:
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <application android:label="AutoLedger" android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
-              <activity android:name=".MainActivity" android:exported="true">
+            <application
+              android:label="AutoLedger"
+              android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+              <activity
+                android:name=".MainActivity"
+                android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN" />
                   <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
               </activity>
-              <service android:name=".BillNotificationListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+              <service
+                android:name=".BillNotificationListener"
+                android:exported="true"
+                android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
                 <intent-filter>
                   <action android:name="android.service.notification.NotificationListenerService" />
                 </intent-filter>
@@ -87,34 +94,255 @@ jobs:
             </application>
           </manifest>
           EOF
-          cat << 'EOF' > app/src/main/java/com/example/autoledger/MainActivity.kt
+          cat << 'EOF' > app/src/main/java/com/example/autoledger/BillStore.kt
           package com.example.autoledger
-          import android.content.Intent
-          import android.os.Bundle
-          import android.provider.Settings
-          import android.widget.Button
-          import androidx.appcompat.app.AppCompatActivity
-          class MainActivity : AppCompatActivity() {
-            override fun onCreate(savedInstanceState: Bundle?) {
-              super.onCreate(savedInstanceState)
-              setContentView(Button(this).apply {
-                text = "打开通知使用权设置"
-                setOnClickListener { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-              })
-            }
+
+          import android.content.Context
+          import org.json.JSONObject
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          data class BillRecord(
+              val time: String,
+              val source: String,
+              val type: String,
+              val amount: Double,
+              val rawText: String
+          )
+
+          object BillStore {
+              private fun logFile(context: Context): File =
+                  File(context.filesDir, "bills.jsonl")
+
+              fun append(context: Context, source: String, type: String, amount: Double, rawText: String) {
+                  val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+                  val obj = JSONObject().apply {
+                      put("time", now)
+                      put("source", source)
+                      put("type", type)
+                      put("amount", amount)
+                      put("rawText", rawText)
+                  }
+                  synchronized(this) {
+                      logFile(context).appendText(obj.toString() + "\n", Charsets.UTF_8)
+                  }
+              }
+
+              fun readAll(context: Context): List<BillRecord> {
+                  val f = logFile(context)
+                  if (!f.exists()) return emptyList()
+                  return synchronized(this) {
+                      f.readLines(Charsets.UTF_8)
+                          .mapNotNull { line ->
+                              if (line.isBlank()) return@mapNotNull null
+                              runCatching {
+                                  val o = JSONObject(line)
+                                  BillRecord(
+                                      time = o.optString("time"),
+                                      source = o.optString("source"),
+                                      type = o.optString("type"),
+                                      amount = o.optDouble("amount", 0.0),
+                                      rawText = o.optString("rawText")
+                                  )
+                              }.getOrNull()
+                          }
+                          .reversed()
+                  }
+              }
+
+              fun clear(context: Context) {
+                  synchronized(this) {
+                      val f = logFile(context)
+                      if (f.exists()) f.delete()
+                  }
+              }
+
+              fun exportCsv(context: Context): File {
+                  val records = readAll(context).reversed()
+                  val out = File(context.cacheDir, "auto_ledger_export.csv")
+                  val sb = StringBuilder("time,source,type,amount,raw_text\n")
+                  for (r in records) {
+                      val esc = r.rawText.replace("\"", "\"\"")
+                      sb.append("\"${r.time}\",\"${r.source}\",\"${r.type}\",${r.amount},\"$esc\"\n")
+                  }
+                  out.writeText(sb.toString(), Charsets.UTF_8)
+                  return out
+              }
+          }
+          EOF
+          cat << 'EOF' > app/src/main/java/com/example/autoledger/BillParser.kt
+          package com.example.autoledger
+
+          object BillParser {
+              private val amountRegex = Regex("""(?:¥|￥|RMB|CNY)?\s*(\d+(?:\.\d{1,2})?)\s*(?:元|块)?""")
+
+              fun detectSource(pkg: String, text: String): String = when {
+                  pkg.contains("tencent.mm") -> "微信"
+                  pkg.contains("eg.android.AlipayGphone") -> "支付宝"
+                  pkg.contains("unionpay") -> "云闪付"
+                  pkg.contains("mms") || pkg.contains("messaging") -> "短信"
+                  text.contains("京东") -> "京东"
+                  text.contains("美团") -> "美团"
+                  else -> pkg.substringAfterLast('.')
+              }
+
+              fun looksLikeBill(text: String): Boolean {
+                  val keywords = listOf("支付", "付款", "收款", "扣款", "消费", "退款", "账单", "入账", "到账", "支出", "金额", "元", "¥", "￥")
+                  return keywords.any { text.contains(it) }
+              }
+
+              fun parseAmount(text: String): Double? {
+                  val match = amountRegex.find(text) ?: return null
+                  return match.groupValues.getOrNull(1)?.toDoubleOrNull()
+              }
+
+              fun detectType(text: String): String = when {
+                  text.contains("退款") || text.contains("收款") || text.contains("入账") || text.contains("到账") -> "收入"
+                  else -> "支出"
+              }
           }
           EOF
           cat << 'EOF' > app/src/main/java/com/example/autoledger/BillNotificationListener.kt
           package com.example.autoledger
+
           import android.service.notification.NotificationListenerService
           import android.service.notification.StatusBarNotification
           import android.util.Log
+
           class BillNotificationListener : NotificationListenerService() {
-            override fun onNotificationPosted(sbn: StatusBarNotification) {
-              val t = sbn.notification?.extras?.getCharSequence("android.title")?.toString().orEmpty()
-              val x = sbn.notification?.extras?.getCharSequence("android.text")?.toString().orEmpty()
-              if (t.isNotBlank() || x.isNotBlank()) Log.d("AutoLedger", "${sbn.packageName}: $t | $x")
-            }
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  val pkg = sbn.packageName ?: return
+                  if (pkg == packageName) return
+                  val extras = sbn.notification?.extras ?: return
+                  val title = extras.getCharSequence("android.title")?.toString().orEmpty()
+                  val text = extras.getCharSequence("android.text")?.toString().orEmpty()
+                  val combined = listOf(title, text).filter { it.isNotBlank() }.joinToString(" - ")
+                  if (combined.isBlank()) return
+                  if (!BillParser.looksLikeBill(combined)) return
+
+                  val amount = BillParser.parseAmount(combined) ?: 0.0
+                  val source = BillParser.detectSource(pkg, combined)
+                  val type = BillParser.detectType(combined)
+
+                  Log.d("AutoLedger", "[$source][$type] $amount | $combined")
+                  BillStore.append(applicationContext, source, type, amount, combined)
+              }
+          }
+          EOF
+          cat << 'EOF' > app/src/main/java/com/example/autoledger/MainActivity.kt
+          package com.example.autoledger
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var summaryView: TextView
+              private lateinit var listView: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(36, 48, 36, 36)
+                  }
+
+                  val barScroll = HorizontalScrollView(this)
+                  val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+                  val permBtn = Button(this).apply {
+                      text = "通知权限"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                      }
+                  }
+                  val refreshBtn = Button(this).apply {
+                      text = "刷新"
+                      setOnClickListener { render() }
+                  }
+                  val exportBtn = Button(this).apply {
+                      text = "导出CSV"
+                      setOnClickListener {
+                          val file = BillStore.exportCsv(this@MainActivity)
+                          Toast.makeText(this@MainActivity, "已导出: ${file.absolutePath}", Toast.LENGTH_LONG).show()
+                      }
+                  }
+                  val clearBtn = Button(this).apply {
+                      text = "清空"
+                      setOnClickListener {
+                          BillStore.clear(this@MainActivity)
+                          render()
+                      }
+                  }
+
+                  bar.addView(permBtn)
+                  bar.addView(refreshBtn)
+                  bar.addView(exportBtn)
+                  bar.addView(clearBtn)
+                  barScroll.addView(bar)
+                  root.addView(barScroll)
+
+                  summaryView = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(0, 24, 0, 16)
+                  }
+                  root.addView(summaryView)
+
+                  val scroll = ScrollView(this)
+                  listView = TextView(this).apply {
+                      textSize = 13f
+                      setLineSpacing(6f, 1.1f)
+                  }
+                  scroll.addView(listView)
+                  root.addView(scroll, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT,
+                      0,
+                      1f
+                  ))
+
+                  setContentView(root)
+                  render()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  render()
+              }
+
+              private fun render() {
+                  val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+                  val records = BillStore.readAll(this)
+                  val todayExpense = records
+                      .filter { it.time.startsWith(today) && it.type == "支出" }
+                      .sumOf { it.amount }
+                  val todayIncome = records
+                      .filter { it.time.startsWith(today) && it.type == "收入" }
+                      .sumOf { it.amount }
+
+                  summaryView.text = "今日支出: ¥${"%.2f".format(todayExpense)}  |  今日收入: ¥${"%.2f".format(todayIncome)}  |  共 ${records.size} 条"
+
+                  if (records.isEmpty()) {
+                      listView.text = "还没有抓到账单通知。\n1. 点上方“通知权限”开启 AutoLedger\n2. 收到支付/扣款通知后切回这里会自动刷新"
+                  } else {
+                      listView.text = records.take(100).joinToString("\n\n") { r ->
+                          val amt = if (r.amount > 0.0) "¥${"%.2f".format(r.amount)}" else "未识别金额"
+                          "[${r.time}] ${r.source} · ${r.type} · $amt\n${r.rawText}"
+                      }
+                  }
+              }
           }
           EOF
       - name: Accept SDK licenses & generate wrapper
